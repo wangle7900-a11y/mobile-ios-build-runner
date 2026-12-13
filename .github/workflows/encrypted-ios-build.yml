@@ -43,17 +43,17 @@ jobs:
           python - <<'PY'
           import json,os,pathlib,sys
           sys.path.insert(0,str(pathlib.Path('.github/scripts').resolve()))
-          import encrypted_ios_runner
-          inputs=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
-          request=inputs['request_id']
-          sys.argv=['encrypted_ios_runner',
-                    '--repo',os.environ['GITHUB_REPOSITORY'],
-                    '--asset',inputs['asset_name'],
-                    '--cipher-sha256',inputs['cipher_sha256'],
-                    '--request',request,
-                    '--work-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/('private-build-'+request)),
-                    '--output-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results')]
           try:
+              import encrypted_ios_runner
+              inputs=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
+              request=inputs['request_id']
+              sys.argv=['encrypted_ios_runner',
+                        '--repo',os.environ['GITHUB_REPOSITORY'],
+                        '--asset',inputs['asset_name'],
+                        '--cipher-sha256',inputs['cipher_sha256'],
+                        '--request',request,
+                        '--work-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/('private-build-'+request)),
+                        '--output-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results')]
               result=encrypted_ios_runner.main()
           except BaseException:
               print('ENCRYPTED_BUILD_FAILED runner_setup')
