@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import plistlib
 import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import traceback
@@ -104,6 +106,55 @@ def check_log(path: Path) -> None:
         raise BuildFailure('Private engine validation reported an error')
 
 
+def normalize_framework_linkage(app: Path, logs: Path, env: dict) -> None:
+    """Canonicalize vendor install names using Apple's native tool before packaging."""
+    def commands(binary: Path) -> list[tuple[int, str]]:
+        data = binary.read_bytes()
+        magic, cpu, _, _, count, total, _, _ = struct.unpack_from('<IiiIIIII', data)
+        if magic != 0xfeedfacf or cpu != 0x0100000c:
+            raise BuildFailure('Unexpected native architecture')
+        cursor = 32
+        result = []
+        for _ in range(count):
+            command, size = struct.unpack_from('<II', data, cursor)
+            if size < 8 or cursor + size > 32 + total:
+                raise BuildFailure('Malformed native commands')
+            if command in (0xc, 0xd, 0x80000018, 0x8000001f, 0x20, 0x80000023):
+                start, = struct.unpack_from('<I', data, cursor + 8)
+                if not 24 <= start < size:
+                    raise BuildFailure('Malformed native string')
+                result.append((command, data[cursor + start:cursor + size].split(b'\0', 1)[0].decode('utf-8')))
+            cursor += size
+        if cursor != 32 + total:
+            raise BuildFailure('Malformed native command size')
+        return result
+
+    info = plistlib.loads((app / 'Info.plist').read_bytes())
+    libraries = {}
+    for plist in (app / 'Frameworks').glob('*.framework/Info.plist'):
+        metadata = plistlib.loads(plist.read_bytes())
+        binary = plist.parent / metadata['CFBundleExecutable']
+        libraries[binary] = '@rpath/' + binary.relative_to(app / 'Frameworks').as_posix()
+    for binary in (app / 'Frameworks').glob('*.dylib'):
+        libraries[binary] = '@rpath/' + binary.name
+    aliases = {}
+    for binary, canonical in libraries.items():
+        for command, name in commands(binary):
+            if command == 0xd:
+                if name in aliases and aliases[name] != canonical:
+                    raise BuildFailure('Ambiguous native install name')
+                aliases[name] = canonical
+    for binary in [app / info['CFBundleExecutable'], *libraries]:
+        flags = []
+        for command, name in commands(binary):
+            if command == 0xd and binary in libraries and name != libraries[binary]:
+                flags.extend(['-id', libraries[binary]])
+            elif command != 0xd and name in aliases and name != aliases[name]:
+                flags.extend(['-change', name, aliases[name]])
+        if flags:
+            private_command(['xcrun', 'install_name_tool', *flags, str(binary)], logs / 'native-linkage.log', env=env)
+
+
 def perform_build(work: Path, plan: dict, logs: Path) -> Path:
     print('ENCRYPTED_BUILD_PHASE ENGINE_SETUP', flush=True)
     if plan.get('godot_version') != GODOT_VERSION:
@@ -175,6 +226,8 @@ def perform_build(work: Path, plan: dict, logs: Path) -> Path:
     payload = work / 'Payload'
     payload.mkdir()
     shutil.copytree(apps[0], payload / apps[0].name, symlinks=True)
+    print('ENCRYPTED_BUILD_PHASE NATIVE_LINKAGE', flush=True)
+    normalize_framework_linkage(payload / apps[0].name, logs, env)
     artifacts = work / 'private-artifacts'
     artifacts.mkdir()
     ipa = artifacts / str(plan['ipa_name'])
