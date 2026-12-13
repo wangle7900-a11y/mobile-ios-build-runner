@@ -1,0 +1,21 @@
+# Generic public macOS availability check. Contains no game files or secrets.
+name: macOS build environment check
+run-name: macOS check ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Check Xcode and iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
