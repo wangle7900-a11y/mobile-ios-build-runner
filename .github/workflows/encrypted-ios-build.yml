@@ -1,0 +1,62 @@
+# Generic encrypted Godot iOS build; contains no project-specific verifier or source.
+name: Encrypted iOS build
+run-name: Encrypted iOS build ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      asset_name: { required: true, type: string }
+      cipher_sha256: { required: true, type: string }
+      request_id: { required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Set up authenticated encryption
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r .github/scripts/requirements-encrypted-build.txt > "$RUNNER_TEMP/crypto-setup.log" 2>&1; then
+            rm -f "$RUNNER_TEMP/crypto-setup.log"
+            echo "ENCRYPTED_BUILD_FAILED encryption_dependency_setup"
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/crypto-setup.log"
+          echo "ENCRYPTION_DEPENDENCY_READY"
+      - name: Build privately and publish encrypted artifacts
+        env:
+          CBUILD_KEY_B64: ${{ secrets.CBUILD_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,pathlib,sys
+          sys.path.insert(0,str(pathlib.Path('.github/scripts').resolve()))
+          import encrypted_ios_runner
+          inputs=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
+          request=inputs['request_id']
+          sys.argv=['encrypted_ios_runner',
+                    '--repo',os.environ['GITHUB_REPOSITORY'],
+                    '--asset',inputs['asset_name'],
+                    '--cipher-sha256',inputs['cipher_sha256'],
+                    '--request',request,
+                    '--work-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/('private-build-'+request)),
+                    '--output-dir',str(pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results')]
+          try:
+              result=encrypted_ios_runner.main()
+          except BaseException:
+              print('ENCRYPTED_BUILD_FAILED runner_setup')
+              result=1
+          raise SystemExit(result)
+          PY
