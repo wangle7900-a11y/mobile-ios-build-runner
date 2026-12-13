@@ -8,6 +8,16 @@ on:
         description: Generic unique build identifier
         required: true
         type: string
+      mode:
+        description: Compile or recheck the authenticated existing Linux binary
+        required: true
+        type: choice
+        options: [build, linux-recheck]
+        default: build
+      source_run_id: { required: false, type: string, default: '' }
+      source_asset: { required: false, type: string, default: '' }
+      source_cipher_sha256: { required: false, type: string, default: '' }
+      source_binary_sha256: { required: false, type: string, default: '' }
 permissions:
   contents: read
 concurrency:
@@ -17,13 +27,14 @@ jobs:
   build:
     name: ${{ matrix.kind }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: ${{ inputs.mode == 'linux-recheck' && 15 || 150 }}
     permissions:
       contents: write
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        kind: [android-arm64, linux-semantics]
+        kind: ${{ fromJSON(inputs.mode == 'linux-recheck' && '["linux-semantics"]' || '["android-arm64","linux-semantics"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +72,8 @@ jobs:
           sys.path.insert(0,str(pathlib.Path('.github/scripts').resolve()))
           try:
               import android_engine_runner
-              request=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']['request_id']
+              inputs=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
+              request=inputs['request_id']
               kind=os.environ['ENGINE_QA_KIND']
               temporary=pathlib.Path(os.environ['RUNNER_TEMP'])
               sys.argv=['android_engine_runner','--repo',os.environ['GITHUB_REPOSITORY'],
@@ -69,6 +81,10 @@ jobs:
                         '--spec-root',str(pathlib.Path('.github/engineqa').resolve()),
                         '--work-dir',str(temporary/('private-engine-'+request+'-'+kind)),
                         '--output-dir',str(temporary/'encrypted-engine-results')]
+              sys.argv+=['--mode',inputs.get('mode','build')]
+              if inputs.get('mode')=='linux-recheck':
+                  for name in ('source_run_id','source_asset','source_cipher_sha256','source_binary_sha256'):
+                      sys.argv+=['--'+name.replace('_','-'),inputs.get(name,'')]
               code=android_engine_runner.main()
           except BaseException:
               print('ENGINE_QA_FAILED runner_setup')

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import ast
+import base64
 import contextlib
 import hashlib
 import json
@@ -18,7 +19,7 @@ import traceback
 import urllib.request
 import zipfile
 
-from build_crypto import encrypt_file, key_from_environment
+from build_crypto import decrypt_file, encrypt_file, key_from_environment
 from encrypted_ios_runner import BuildFailure, child_environment, encrypted_result, private_command, sha, safe_extract
 
 COMMIT = '14d19694e0c88a3f9e82d899a0400f27a24c176e'
@@ -255,6 +256,92 @@ def check_fixture_log(path: Path) -> None:
     require(not inside and blocks > 0, 'Expected dependency-error fixture was not exercised')
 
 
+def run_linux_fixtures(binary: Path, work: Path, root: Path, spec: dict, logs: Path,
+                       artifacts: Path, env: dict) -> None:
+    fixtures = work / 'fixtures'
+    safe_extract(relative_file(root, spec['fixture_archive']), fixtures)
+    transformations = []
+    for format_ in spec['fixture_formats']:
+        project = fixtures / format_ / 'project.godot'
+        before = sha(project)
+        text = project.read_bytes()
+        require(b'[application]' in text and b'run/flush_stdout_on_print' not in text,
+                'Unexpected fixture logging setting')
+        newline = b'\r\n' if b'\r\n' in text else b'\n'
+        project.write_bytes(text.replace(b'[application]', b'[application]' + newline + b'run/flush_stdout_on_print=true', 1))
+        transformations.append({'project': format_ + '/project.godot', 'before_sha256': before,
+                                'after_sha256': sha(project), 'setting': 'application/run/flush_stdout_on_print',
+                                'value': True, 'purpose': 'Keep expected stdout markers ordered with unbuffered stderr'})
+    # All semantic scripts and the frozen input ZIP stay byte-for-byte unchanged.
+    for name, digest in spec['fixture_files'].items():
+        if name not in ('source/project.godot', 'gdc/project.godot'):
+            require(sha(relative_file(fixtures, name)) == digest, 'Semantic fixture changed')
+    (artifacts / 'fixture-log-settings.json').write_text(json.dumps(transformations, indent=2), encoding='utf-8')
+    reports = []
+    print('ENGINE_QA_PHASE SEMANTIC_AB', flush=True)
+    for format_ in spec['fixture_formats']:
+        for mode in (False, True):
+            name = 'semantics-' + format_ + '-' + str(mode).lower()
+            report = artifacts / (name + '.json')
+            private_command([str(binary), '--headless', '--path', str(fixtures / format_), '--script',
+                             'res://' + spec['fixture_entry'], '--', '--early-ast-release=' + str(mode).lower(),
+                             '--report=' + str(report)], logs / (name + '.log'), env=env, timeout=240)
+            result = json.loads(report.read_text(encoding='utf-8'))
+            require(result.get('early_ast_release') is mode, 'Fixture ignored requested setting')
+            check_fixture_log(logs / (name + '.log'))
+            reports.append(result)
+    compare_semantics(reports, spec['fixture_required_cases'])
+
+
+def linux_recheck(work: Path, root: Path, spec: dict, logs: Path, args, key: bytes, token: str) -> None:
+    require(args.kind == 'linux-semantics' and re.fullmatch(r'[0-9]{1,20}', args.source_run_id) is not None and
+            re.fullmatch(r'result-[A-Za-z0-9_-]+-linux-semantics\.cbuild', args.source_asset) is not None and
+            all(re.fullmatch(r'[a-f0-9]{64}', value) for value in (args.source_cipher_sha256, args.source_binary_sha256)),
+            'Invalid restricted replay input')
+    env = child_environment()
+    env.update(XDG_DATA_HOME=str(work / 'user-data'), XDG_CONFIG_HOME=str(work / 'user-config'),
+               XDG_CACHE_HOME=str(work / 'user-cache'))
+    transport = child_environment({'GH_TOKEN': token})
+    print('ENGINE_QA_PHASE AUTHENTICATE_REUSED_BINARY', flush=True)
+    private_command(['gh', 'api', 'repos/' + args.repo + '/actions/runs/' + args.source_run_id],
+                    logs / 'source-run.json', env=transport)
+    run = json.loads((logs / 'source-run.json').read_text(encoding='utf-8'))
+    require(run['path'] == '.github/workflows/android-engine-qa.yml' and
+            run['display_title'].startswith('Engine QA '), 'Unexpected source workflow')
+    require(args.source_asset == 'result-' + run['display_title'][len('Engine QA '):] + '-linux-semantics.cbuild',
+            'Encrypted asset does not belong to source run')
+    private_command(['gh', 'api', 'repos/' + args.repo + '/contents/.github/engineqa/spec.json?ref=' + run['head_sha']],
+                    logs / 'source-spec-response.json', env=transport)
+    prior = json.loads(base64.b64decode(json.loads((logs / 'source-spec-response.json').read_text())['content']))
+    for field in ('source_commit', 'patch_sha256', 'fixture_archive_sha256', 'cpp_define'):
+        require(prior[field] == spec[field], 'Reused binary source/patch/fixture association mismatch')
+    incoming = work / 'reused.cbuild'
+    private_command(['gh', 'release', 'download', 'encrypted-results', '--repo', args.repo,
+                     '-p', args.source_asset, '-O', str(incoming)], logs / 'reuse-download.log', env=transport)
+    require(sha(incoming) == args.source_cipher_sha256, 'Reused ciphertext digest mismatch')
+    plain = work / 'reused.zip'
+    decrypt_file(incoming, plain, key)
+    safe_extract(plain, work / 'reused')
+    binary = work / 'reused/private-artifacts/godot.linuxbsd.template_release.x86_64'
+    require(sha(binary) == args.source_binary_sha256, 'Reused native binary digest mismatch')
+    require((work / 'reused/logs/source.log').read_text().splitlines()[-1] == COMMIT,
+            'Reused build upstream revision mismatch')
+    native = inspect_elf(binary, android=False)
+    artifacts = work / 'private-artifacts'
+    artifacts.mkdir()
+    for name in (binary.name, 'LICENSE.txt', 'COPYRIGHT.txt'):
+        shutil.copy2(work / 'reused/private-artifacts' / name, artifacts / name)
+    shutil.copytree(work / 'reused/logs', logs / 'reused-build')
+    run_linux_fixtures(binary, work, root, spec, logs, artifacts, env)
+    require(sha(binary) == args.source_binary_sha256, 'Reused binary changed during QA')
+    manifest = {'source_commit': COMMIT, 'patch_sha256': spec['patch_sha256'], 'cpp_define': DEFINE,
+                'build_kind': args.kind, 'mode': 'linux-recheck', 'native_compilation': False,
+                'source_run_id': args.source_run_id, 'source_run_commit': run['head_sha'],
+                'source_cipher_sha256': args.source_cipher_sha256, 'artifacts': [native],
+                'fixture_sha256': spec['fixture_files'], 'runtime_phone_tested': False}
+    (artifacts / 'engine-manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+
+
 def build(work: Path, root: Path, spec: dict, kind: str, logs: Path) -> None:
     env = child_environment()
     env.update(XDG_DATA_HOME=str(work / 'user-data'), XDG_CONFIG_HOME=str(work / 'user-config'),
@@ -291,22 +378,7 @@ def build(work: Path, root: Path, spec: dict, kind: str, logs: Path) -> None:
         require(binary.is_file(), 'Expected Linux release executable missing')
         records.append(inspect_elf(binary, android=False))
         shutil.copy2(binary, artifacts / binary.name)
-        fixtures = work / 'fixtures'
-        safe_extract(relative_file(root, spec['fixture_archive']), fixtures)
-        reports = []
-        print('ENGINE_QA_PHASE SEMANTIC_AB', flush=True)
-        for format_ in spec['fixture_formats']:
-            for mode in (False, True):
-                name = 'semantics-' + format_ + '-' + str(mode).lower()
-                report = artifacts / (name + '.json')
-                private_command([str(binary), '--headless', '--path', str(fixtures / format_), '--script',
-                                 'res://' + spec['fixture_entry'], '--', '--early-ast-release=' + str(mode).lower(),
-                                 '--report=' + str(report)], logs / (name + '.log'), env=env, timeout=240)
-                result = json.loads(report.read_text(encoding='utf-8'))
-                require(result.get('early_ast_release') is mode, 'Fixture ignored requested setting')
-                check_fixture_log(logs / (name + '.log'))
-                reports.append(result)
-        compare_semantics(reports, spec['fixture_required_cases'])
+        run_linux_fixtures(binary, work, root, spec, logs, artifacts, env)
     manifest = {'source_commit': COMMIT, 'patch_sha256': spec['patch_sha256'], 'cpp_define': DEFINE,
                 'build_kind': kind, 'command': command, 'artifacts': records,
                 'android_features': 'default modules/3D/XR/Vulkan/OpenGL/GDExtension retained' if kind == 'android-arm64' else 'NOT A GAME ENGINE DELIVERY: reduced headless semantic fixture runner',
@@ -320,6 +392,11 @@ def main() -> int:
     parser.add_argument('--repo', required=True)
     parser.add_argument('--request', required=True)
     parser.add_argument('--kind', choices=KINDS, required=True)
+    parser.add_argument('--mode', choices=('build', 'linux-recheck'), default='build')
+    parser.add_argument('--source-run-id', default='')
+    parser.add_argument('--source-asset', default='')
+    parser.add_argument('--source-cipher-sha256', default='')
+    parser.add_argument('--source-binary-sha256', default='')
     parser.add_argument('--spec-root', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
@@ -347,7 +424,10 @@ def main() -> int:
     try:
         spec = validate_spec(args.spec_root.resolve())
         result['phase'] = 'build'
-        build(work, args.spec_root.resolve(), spec, args.kind, logs)
+        if args.mode == 'linux-recheck':
+            linux_recheck(work, args.spec_root.resolve(), spec, logs, args, key, token)
+        else:
+            build(work, args.spec_root.resolve(), spec, args.kind, logs)
         result.update(ok=True, phase='complete')
     except BaseException:
         (logs / 'private-failure.txt').write_text(traceback.format_exc(), encoding='utf-8')
