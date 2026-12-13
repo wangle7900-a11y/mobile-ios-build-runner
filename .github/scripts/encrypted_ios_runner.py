@@ -237,6 +237,7 @@ def perform_build(work: Path, plan: dict, logs: Path) -> Path:
     ipa.with_suffix('.ipa.sha256').write_text(sha(ipa) + '  ' + ipa.name + '\n', encoding='utf-8')
     print('ENCRYPTED_BUILD_PHASE VERIFY', flush=True)
     private_command([sys.executable, str(work / 'envelope/private/verify_ipa.py'), '--ipa', str(ipa),
+                     '--build', str(plan.get('bundle_build', '1')),
                      '--report', str(artifacts / 'ipa-validation.json')], logs / 'ipa-validation.log', env=env)
     return artifacts
 
