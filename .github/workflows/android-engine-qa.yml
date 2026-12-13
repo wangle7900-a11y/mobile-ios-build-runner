@@ -1,0 +1,77 @@
+# Generic upstream-only QA. No game input, plaintext build artifact or public detailed log.
+name: Encrypted Android engine QA
+run-name: Engine QA ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Generic unique build identifier
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: engine-qa-${{ inputs.request_id }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: ${{ matrix.kind }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [android-arm64, linux-semantics]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v4
+        if: matrix.kind == 'android-arm64'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up pinned Linux dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r .github/scripts/requirements-linux-engine.txt > "$RUNNER_TEMP/engine-crypto-setup.log" 2>&1; then
+            rm -f "$RUNNER_TEMP/engine-crypto-setup.log"
+            echo "ENGINE_QA_FAILED dependency_setup"
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/engine-crypto-setup.log"
+          echo "ENGINE_QA_DEPENDENCIES_READY"
+      - name: Compile upstream engine and publish ciphertext
+        env:
+          CBUILD_KEY_B64: ${{ secrets.CBUILD_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_QA_KIND: ${{ matrix.kind }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,pathlib,sys
+          sys.path.insert(0,str(pathlib.Path('.github/scripts').resolve()))
+          try:
+              import android_engine_runner
+              request=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']['request_id']
+              kind=os.environ['ENGINE_QA_KIND']
+              temporary=pathlib.Path(os.environ['RUNNER_TEMP'])
+              sys.argv=['android_engine_runner','--repo',os.environ['GITHUB_REPOSITORY'],
+                        '--request',request,'--kind',kind,
+                        '--spec-root',str(pathlib.Path('.github/engineqa').resolve()),
+                        '--work-dir',str(temporary/('private-engine-'+request+'-'+kind)),
+                        '--output-dir',str(temporary/'encrypted-engine-results')]
+              code=android_engine_runner.main()
+          except BaseException:
+              print('ENGINE_QA_FAILED runner_setup')
+              code=1
+          raise SystemExit(code)
+          PY

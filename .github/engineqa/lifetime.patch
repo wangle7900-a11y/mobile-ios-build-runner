@@ -1,0 +1,104 @@
+diff --git a/modules/gdscript/gdscript_compiler.h b/modules/gdscript/gdscript_compiler.h
+--- a/modules/gdscript/gdscript_compiler.h
++++ b/modules/gdscript/gdscript_compiler.h
+@@ -176,7 +176,8 @@
+ public:
+ 	static void convert_to_initializer_type(Variant &p_variant, const GDScriptParser::VariableNode *p_node);
+ 	static void make_scripts(GDScript *p_script, const GDScriptParser::ClassNode *p_class, bool p_keep_state);
+-	Error compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state = false);
++	// The default preserves dependency finishing for editor/test callers.
++	Error compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state = false, bool p_finish_dependencies = true);
+ 
+ 	String get_error() const;
+ 	int get_error_line() const;
+diff --git a/modules/gdscript/gdscript_compiler.cpp b/modules/gdscript/gdscript_compiler.cpp
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -3296,7 +3296,7 @@
+ 	}
+ }
+ 
+-Error GDScriptCompiler::compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state) {
++Error GDScriptCompiler::compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state, bool p_finish_dependencies) {
+ 	err_line = -1;
+ 	err_column = -1;
+ 	error = "";
+@@ -3333,9 +3333,11 @@
+ 		GDScriptCache::add_static_script(p_script);
+ 	}
+ 
+-	err = GDScriptCache::finish_compiling(main_script->path);
+-	if (err) {
+-		_set_error(R"(Failed to compile depended scripts.)", nullptr);
++	if (p_finish_dependencies) {
++		err = GDScriptCache::finish_compiling(main_script->path);
++		if (err) {
++			_set_error(R"(Failed to compile depended scripts.)", nullptr);
++		}
+ 	}
+ 	return err;
+ }
+diff --git a/modules/gdscript/gdscript.cpp b/modules/gdscript/gdscript.cpp
+--- a/modules/gdscript/gdscript.cpp
++++ b/modules/gdscript/gdscript.cpp
+@@ -811,8 +811,13 @@
+ #endif
+ 
+ 	valid = false;
++	Error err;
++#if defined(GODOT_GDSCRIPT_EARLY_AST_RELEASE) && GODOT_GDSCRIPT_EARLY_AST_RELEASE && !defined(TOOLS_ENABLED) && !defined(DEBUG_ENABLED)
++	// Same-binary diagnostic switch; no registered setting or new UI is needed.
++	const bool release_reload_temporaries = bool(ProjectSettings::get_singleton()->get_setting("memory/gdscript/release_reload_temporaries", true));
++	{
++#endif
+ 	GDScriptParser parser;
+-	Error err;
+ 	if (!binary_tokens.is_empty()) {
+ 		err = parser.parse_binary(binary_tokens, path);
+ 	} else {
+@@ -848,7 +853,11 @@
+ 	can_run = ScriptServer::is_scripting_enabled() || parser.is_tool();
+ 
+ 	GDScriptCompiler compiler;
++#if defined(GODOT_GDSCRIPT_EARLY_AST_RELEASE) && GODOT_GDSCRIPT_EARLY_AST_RELEASE && !defined(TOOLS_ENABLED) && !defined(DEBUG_ENABLED)
++	err = compiler.compile(&parser, this, p_keep_state, !release_reload_temporaries);
++#else
+ 	err = compiler.compile(&parser, this, p_keep_state);
++#endif
+ 
+ 	if (err) {
+ 		// TODO: Provide the script function as the first argument.
+@@ -878,6 +887,33 @@
+ 			// TODO: Provide the script function as the first argument.
+ 			EngineDebugger::get_script_debugger()->send_error("GDScript::reload", get_script_path(), warning.start_line, warning.get_name(), warning.get_message(), false, ERR_HANDLER_WARNING, si);
+ 		}
++	}
++#endif
++
++#if defined(GODOT_GDSCRIPT_EARLY_AST_RELEASE) && GODOT_GDSCRIPT_EARLY_AST_RELEASE && !defined(TOOLS_ENABLED) && !defined(DEBUG_ENABLED)
++	if (!release_reload_temporaries) {
++		// Baseline A/B branch: finish happened inside compile above, and static
++		// initialization still runs before the original temporaries are destroyed.
++		if (can_run) {
++			err = _static_init();
++			if (err) {
++				return err;
++			}
++		}
++		reloading = false;
++		return OK;
++	}
++	} // Destroy local compiler, analyzer and parser before following dependencies.
++
++	// Preserve the cache's owner-first cycle guard and dependency-before-static-init order.
++	err = GDScriptCache::finish_compiling(path);
++	if (err) {
++		_err_print_error("GDScript::reload", path.is_empty() ? "built-in" : (const char *)path.utf8().get_data(), 0, "Compile Error: Failed to compile depended scripts.", false, ERR_HANDLER_SCRIPT);
++		if (can_run && EngineDebugger::is_active()) {
++			GDScriptLanguage::get_singleton()->debug_break_parse(_get_debug_path(), 0, "Parser Error: Failed to compile depended scripts.");
++		}
++		reloading = false;
++		return can_run ? ERR_COMPILATION_FAILED : err;
+ 	}
+ #endif
+ 
