@@ -1,0 +1,205 @@
+name: Encrypted Xcode validation
+run-name: Build ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag_id: {required: true, type: string}
+      tag: {required: true, type: string}
+      digest: {required: true, type: string}
+      target: {required: true, type: choice, options: [simulator,device]}
+      host: {required: true, type: choice, options: [macos-15,macos-26,macos-15-intel,macos-26-intel]}
+permissions:
+  contents: write
+jobs:
+  compile:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.host }}
+    timeout-minutes: 110
+    steps:
+      - name: Compile and return encrypted results
+        env:
+          JOB_KEY: ${{ secrets[format('XJOB_{0}', inputs.tag_id)] }}
+          JOB_TAG: ${{ inputs.tag }}
+          ZIP_HASH: ${{ inputs.digest }}
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          python3 - 2>"$RUNNER_TEMP/diagnostics" <<'PY'
+          """Generic Xcode job. Only encrypted objects ever leave the workspace."""
+          import base64, hashlib, json, os, pathlib, plistlib, re, shutil, subprocess, sys, time, zipfile
+          from pathlib import Path
+          key=base64.b64decode(os.environ.pop("JOB_KEY"),validate=True)
+          token=os.environ.pop("GH_TOKEN")
+          tag=os.environ.pop("JOB_TAG")
+          repo=os.environ["GITHUB_REPOSITORY"]
+          assert len(key)==32 and re.fullmatch("build-[0-9a-f]{20}",tag)
+          root=Path(os.environ["RUNNER_TEMP"])/tag
+          root.mkdir(mode=0o700)
+          os.chdir(root)
+          out=root/"result"
+          out.mkdir()
+          log=(out/"commands.log").open("wb",buffering=0)
+          def sha(path):
+              h=hashlib.sha256()
+              with open(path,"rb") as stream:
+                  for buf in iter(lambda:stream.read(2**20),b""):h.update(buf)
+              return h.hexdigest()
+          def gh(*args):
+              for attempt in range(4):
+                  r=subprocess.run(["gh","release",*args,"-R",repo],stdout=log,stderr=log,env={**os.environ,"GH_TOKEN":token})
+                  if r.returncode==0:return
+                  time.sleep(4)
+              raise RuntimeError("release transfer")
+          def run(*args,cwd=root,limit=300,check=True,capture=False):
+              r=subprocess.run(args,cwd=cwd,stdout=subprocess.PIPE if capture else log,stderr=log,timeout=limit,check=check)
+              if capture:return r.stdout.decode().strip()
+              return r.returncode
+          def phase(name):
+              print(name,flush=True)
+              with (out/"progress").open("a") as f:print(name,file=f)
+          def crypto(source,target,mode):
+              subprocess.run([root/"cipher",mode,source,target],input=key,check=True,stdout=log,stderr=log)
+          def simulate(app):
+              phase("SIMULATOR")
+              devices=json.loads(run("xcrun","simctl","list","devices","available","-j",capture=True))["devices"]
+              choices=[d for rt,ds in devices.items() if ".iOS-" in rt for d in ds if d["name"].startswith("iPhone")]
+              picked=next((d for d in choices if d["name"] in ("iPhone SE (3rd generation)","iPhone 16e")),choices[0])
+              ident=picked["udid"]
+              bundle=plistlib.loads((app/"Info.plist").read_bytes())["CFBundleIdentifier"]
+              (out/"hardware.json").write_text(json.dumps(picked))
+              run("xcrun","simctl","boot",ident,check=False)
+              run("xcrun","simctl","bootstatus",ident,"-b",limit=600)
+              run("xcrun","simctl","install",ident,app,limit=500)
+              container=Path(run("xcrun","simctl","get_app_container",ident,bundle,"data",capture=True))
+              time.sleep(50)
+              result=run("xcrun","simctl","launch","--stdout="+str(root/"session-out.log"),"--stderr="+str(root/"session-err.log"),ident,bundle,limit=420,capture=True)
+              pid=result.strip().split()[-1]
+              assert pid.isdigit()
+              dest=container/"Documents/run.txt"
+              captured=set()
+              shots=[]
+              def snap(name):
+                  for proc,ts in shots:
+                      if proc.poll() is None:
+                          if time.monotonic()-ts<65:return False
+                          proc.kill()
+                  shots.append((subprocess.Popen(["xcrun","simctl","io",ident,"screenshot",out/(name+".png")],stdout=log,stderr=log),time.monotonic()))
+                  return True
+              s=""
+              again=False
+              try:
+                  for n in range(540):
+                      time.sleep(2)
+                      s=dest.read_text(errors="replace") if dest.exists() else ""
+                      if s:(out/"run.txt").write_text(s)
+                      for event in ("PANEL","BATTLE","PICK=","END scene="):
+                          if event in s and event not in captured:
+                              if snap("sample"+str(n)):captured.add(event)
+                      if "END scene=" in s:break
+                      if n in (22,100,210,390,530):snap("screen"+str(n))
+                      if n%15==0:
+                          alive=run("ps","-p",pid,"-o","pid,rss,pcpu,etime,comm",check=False)==0
+                          if not alive and n>=15:
+                              if again or s:break
+                              again=True
+                              time.sleep(20)
+                              result=run("xcrun","simctl","launch","--stdout="+str(root/"second-out.log"),"--stderr="+str(root/"second-err.log"),ident,bundle,limit=420,capture=True)
+                              pid=result.strip().split()[-1]
+                              assert pid.isdigit()
+                              snap("restart")
+                  for proc,ts in shots:
+                      if proc.poll() is None:
+                          try:proc.wait(timeout=40)
+                          except subprocess.TimeoutExpired:proc.kill()
+              finally:
+                  for f in (root/"session-out.log",root/"session-err.log",root/"second-err.log",root/"second-out.log"):
+                      if f.exists():shutil.copy2(f,out/f.name)
+                  if dest.exists():
+                      s=dest.read_text(errors="replace")
+                      (out/"run.txt").write_text(s)
+                  if "END scene=" not in s:
+                      try:
+                          run("xcrun","simctl","spawn",ident,"log","show","--style","compact","--last","8m","--predicate",'eventMessage CONTAINS[c] "'+bundle+'" OR process == "'+app.stem+'"',limit=140,check=False)
+                      except subprocess.TimeoutExpired:pass
+                      for logs in [Path.home()/"Library/Logs/DiagnosticReports",Path(picked["dataPath"])/"Library/Logs/CrashReporter"]:
+                          for path in logs.rglob("*.ips"):
+                              if path.name.startswith(app.stem) or path.name.startswith("JetsamEvent"):shutil.copy2(path,out/("diag-"+str(len(list(out.iterdir())))+".txt"))
+                  try:run("xcrun","simctl","shutdown",ident,limit=60,check=False)
+                  except subprocess.TimeoutExpired:pass
+              if "END scene=" not in s:raise ValueError("gameplay did not complete")
+          def build():
+              phase("TRANSFER")
+              gh("download",tag,"-p","i-*.bin","-D",str(root))
+              pieces=sorted(root.glob("i-*.bin"))
+              assert pieces
+              with open("in.zip","wb") as stream:
+                  for i,p in enumerate(pieces):
+                      assert p.name=="i-%03d.bin"%i
+                      crypto(p,"temp","open")
+                      with open("temp","rb") as f:shutil.copyfileobj(f,stream)
+                      p.unlink();Path("temp").unlink()
+              assert sha("in.zip")==os.environ.pop("ZIP_HASH")
+              phase("EXTRACT")
+              run("unzip","-q","in.zip")
+              Path("in.zip").unlink()
+              path=root/"Xcode"
+              run("chmod","-R","u+x",path)
+              sim=os.environ["TARGET"]=="simulator"
+              sdk="iphonesimulator" if sim else "iphoneos"
+              arch=os.uname().machine if sim else "arm64"
+              if Path("/Applications/Xcode_26.3.app").is_dir():os.environ["DEVELOPER_DIR"]="/Applications/Xcode_26.3.app/Contents/Developer"
+              run("xcodebuild","-version")
+              run("df","-h",".")
+              phase("XCODE")
+              run("xcodebuild","-project","Unity-iPhone.xcodeproj","-scheme","Unity-iPhone","-configuration","Release","-sdk",sdk,"-arch",arch,"-derivedDataPath",root/"out","CODE_SIGNING_ALLOWED=NO","CODE_SIGNING_REQUIRED=NO","CODE_SIGN_IDENTITY=","COMPILER_INDEX_STORE_ENABLE=NO",cwd=path,limit=3600)
+              app,=(root/"out/Build/Products"/("Release-"+sdk)).glob("*.app")
+              info=plistlib.loads((app/"Info.plist").read_bytes())
+              for exe in (app/info["CFBundleExecutable"],app/"Frameworks/UnityFramework.framework/UnityFramework"):
+                  run("lipo",exe,"-verify_arch",arch)
+              if sim:simulate(app)
+              else:
+                  phase("PACKAGE")
+                  Path("Payload").mkdir()
+                  shutil.move(str(app),str(Path("Payload")/app.name))
+                  run("zip","-qry",out/"app.ipa","Payload")
+                  run("unzip","-tq",out/"app.ipa")
+                  (out/"sha256").write_text(sha(out/"app.ipa"))
+          def main():
+              Path("cipher.swift").write_text("""
+          import Foundation
+          import CryptoKit
+          let a=CommandLine.arguments
+          let k=SymmetricKey(data:FileHandle.standardInput.readDataToEndOfFile())
+          let b=try Data(contentsOf:URL(fileURLWithPath:a[2]))
+          let data:Data
+          if a[1]=="open" { data=try AES.GCM.open(AES.GCM.SealedBox(combined:b),using:k) }
+          else { data=try AES.GCM.seal(b,using:k).combined! }
+          try data.write(to:URL(fileURLWithPath:a[3]))
+          """)
+              run("xcrun","swiftc","cipher.swift","-o","cipher")
+              ok=False
+              try:
+                  build();ok=True
+              except BaseException:
+                  import traceback
+                  (out/"error.txt").write_text(traceback.format_exc())
+              phase("ENCRYPT")
+              log.flush()
+              with zipfile.ZipFile("result.zip","w",zipfile.ZIP_DEFLATED,compresslevel=4) as z:
+                  for f in out.iterdir():
+                      if f.is_file():z.write(f,f.name,compress_type=zipfile.ZIP_STORED if f.suffix==".ipa" else zipfile.ZIP_DEFLATED)
+              with open("result.zip","rb") as f:
+                  i=0
+                  while buf:=f.read(64*1024*1024):
+                      Path("temp").write_bytes(buf)
+                      name="o-%03d.bin"%i
+                      crypto("temp",name,"seal")
+                      gh("upload",tag,name,"--clobber")
+                      i+=1
+              print("DONE" if ok else "CHECK_ENCRYPTED_REPORT",flush=True)
+              return int(not ok)
+          if __name__=="__main__":sys.exit(main())
+          PY
