@@ -1,0 +1,17 @@
+name: Xcode Intel environment check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15-intel
+    timeout-minutes: 4
+    steps:
+      - name: Check iPhone toolchain
+        run: |
+          set -eu
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun simctl list devices available | grep iPhone | sed -n '1,6p'
+          ls /Applications | grep Xcode
